@@ -1,0 +1,10 @@
+/target
+/dist/
+/_dict_tmp
+/assets/sensevoice/*.onnx
+/assets/sensevoice/tokens.txt
+*.log
+*.tmp
+*.part
+.DS_Store
+Thumbs.db

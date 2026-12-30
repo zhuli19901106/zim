@@ -1,0 +1,27 @@
+[package]
+name = "zim-tsf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "zim_tsf"
+crate-type = ["cdylib"]
+
+[dependencies]
+zim-core = { path = "../zim-core" }
+zim-win = { path = "../zim-win" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61.2"
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_TextServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

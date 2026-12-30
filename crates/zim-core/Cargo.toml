@@ -1,0 +1,15 @@
+[package]
+name = "zim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+once_cell.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,4 @@
+[env]
+# Vendored sherpa-onnx Windows x64 runtime (from the official sherpa-onnx-core
+# 2.0.4 PyPI package) so local Speech recognition builds offline.
+SHERPA_ONNX_LIB_DIR = { value = "assets/sensevoice/sherpa", relative = true }

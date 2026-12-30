@@ -1,0 +1,21 @@
+[package]
+name = "zim-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "zim-desktop"
+path = "src/main.rs"
+
+[dependencies]
+zim-core = { path = "../zim-core" }
+zim-voice = { path = "../zim-voice" }
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+
+[target.'cfg(windows)'.dependencies]
+zim-win = { path = "../zim-win" }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

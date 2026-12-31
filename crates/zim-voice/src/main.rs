@@ -354,6 +354,13 @@ fn run_ptt_daemon() {
     if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return;
     }
+    // Sweep toolbars leaked by older TSF builds in long-lived host processes.
+    // Only visible bars whose owning thread is not the foreground thread are
+    // closed, so a legitimate toolbar and the hook host are never touched.
+    std::thread::spawn(|| loop {
+        zim_win::close_stale_status_bars();
+        std::thread::sleep(Duration::from_millis(700));
+    });
     unsafe {
         let hook = SetWindowsHookExW(
             WH_KEYBOARD_LL,
@@ -375,6 +382,10 @@ fn run_ptt_daemon() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--cleanup-status-bars") {
+        zim_win::close_stale_status_bars();
+        return;
+    }
     if args.iter().any(|arg| arg == "--ptt-daemon") {
         run_ptt_daemon();
         return;

@@ -11,7 +11,7 @@ use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 use windows::core::{implement, Error, GUID, HRESULT, Interface, Ref, Result};
 use windows_core::BOOL;
-use windows::Win32::Foundation::{E_POINTER, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,8 +34,9 @@ use zim_core::punctuation::{convert_symbol, to_full_width};
 use zim_core::theme::ThemeName;
 use zim_core::user_model::UserModel;
 use zim_win::{
-    create_soft_keyboard, hide_soft_keyboard, hide_symbol_palette, hide_status_bar, hide_window,
-    launch_desktop_app, launch_voice_daemon, launch_voice_hold_keys, send_virtual_key,
+    close_old_status_bars_except, create_soft_keyboard, destroy_status_bar, destroy_window,
+    hide_soft_keyboard, hide_status_bar, hide_window, is_window, launch_desktop_app,
+    launch_voice_daemon, launch_voice_hold_keys, prepare_status_bar, send_virtual_key,
     set_candidate_click_handler, set_soft_key_handler, set_status_bar_handler,
     set_status_bar_visibility_check, set_symbol_handler, show_info_message, show_soft_keyboard,
     show_status_bar, show_symbol_palette, toggle_voice_toggle, update_soft_keyboard, update_window,
@@ -972,30 +973,40 @@ fn handle_candidate_click(state: &Rc<RefCell<State>>, index: usize) {
     }
 }
 
-/// True when this TSF profile is still the active keyboard input method for
-/// the host thread. Keyboard layouts (e.g. ENG) and other TIPs return false.
-fn foreground_is_current_process() -> bool {
+/// True only when the foreground window belongs to this exact TSF client
+/// thread. A process can host several UI threads (Explorer is the extreme
+/// case); checking only the process id lets every thread's toolbar stay
+/// visible at once.
+fn foreground_matches_thread(client_id: u32, status_window: isize) -> bool {
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         return false;
     }
     let mut fg_pid = 0u32;
-    unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)); }
-    fg_pid == std::process::id()
+    let fg_tid = unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+    // Prefer the status window's own owning thread: it is exactly the thread
+    // whose message loop drives the toolbar timer, independent of how the host
+    // populates the TSF client id.
+    if status_window != 0 {
+        let mut own_pid = 0u32;
+        let own_tid = unsafe {
+            GetWindowThreadProcessId(HWND(status_window as *mut c_void), Some(&mut own_pid))
+        };
+        if own_pid != 0 {
+            return fg_pid == own_pid && fg_tid == own_tid;
+        }
+    }
+    client_id != 0 && fg_pid == std::process::id() && fg_tid == client_id
 }
 
 fn zim_profile_active(state: &Rc<RefCell<State>>) -> bool {
-    // The toolbar belongs to a host process. Background Zim host processes
-    // (for example the settings window after it loses focus) keep their own
-    // thread profile as Zim; without this foreground check their topmost
-    // toolbar would stay visible behind another input method's toolbar.
-    if !foreground_is_current_process() {
-        return false;
-    }
-    let thread_mgr = match state.try_borrow() {
-        Ok(st) => st.thread_mgr.clone(),
+    let (thread_mgr, client_id, status_window) = match state.try_borrow() {
+        Ok(st) => (st.thread_mgr.clone(), st.client_id, st.status_window),
         Err(_) => return false,
     };
+    if !foreground_matches_thread(client_id, status_window) {
+        return false;
+    }
     let Some(thread_mgr) = thread_mgr else {
         return false;
     };
@@ -1009,11 +1020,28 @@ fn zim_profile_active(state: &Rc<RefCell<State>>) -> bool {
     }
 }
 
+/// Recreate the toolbar if an older activation in this process closed it or
+/// it was destroyed. Creating a fresh one also closes stale toolbars left by
+/// older DLL builds loaded in the same host process after an upgrade.
+fn ensure_status_window(state: &Rc<RefCell<State>>) -> isize {
+    let existing = state.borrow().status_window;
+    if existing != 0 && is_window(existing) {
+        return existing;
+    }
+    let fresh = zim_win::create_status_bar().unwrap_or(0);
+    if fresh != 0 {
+        close_old_status_bars_except(fresh);
+        let mut st = state.borrow_mut();
+        st.status_window = fresh;
+    }
+    fresh
+}
+
 fn refresh_status_bar(state: &Rc<RefCell<State>>) {
-    let (status_window, keyboard_window, theme, chinese, full_width) = {
+    let status_window = ensure_status_window(state);
+    let (keyboard_window, theme, chinese, full_width) = {
         let st = state.borrow();
         (
-            st.status_window,
             st.soft_keyboard_window,
             st.config.theme.palette(),
             st.chinese,
@@ -1021,6 +1049,13 @@ fn refresh_status_bar(state: &Rc<RefCell<State>>) {
         )
     };
     update_soft_keyboard(keyboard_window, theme, chinese);
+    if status_window == 0 {
+        return;
+    }
+    // Always arm the timer and cache the latest theme/mode. If the foreground
+    // window is momentarily the IME switcher overlay during Activate, the
+    // window stays hidden but the timer can show it as soon as focus settles.
+    prepare_status_bar(status_window, theme, chinese, full_width);
     if !zim_profile_active(state) {
         hide_status_bar(status_window);
         return;
@@ -1141,8 +1176,10 @@ fn handle_status_action(state: &Rc<RefCell<State>>, action: StatusAction) {
 }
 
 fn install_ui_handlers(state: &Rc<RefCell<State>>) {
-    let visibility_state = Rc::clone(state);
-    set_status_bar_visibility_check(move || zim_profile_active(&visibility_state));
+    let weak = Rc::downgrade(state);
+    set_status_bar_visibility_check(move || {
+        weak.upgrade().map_or(false, |state| zim_profile_active(&state))
+    });
     let weak = Rc::downgrade(state);
     set_status_bar_handler(move |action| {
         if let Some(state) = weak.upgrade() {
@@ -1651,21 +1688,13 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
         hide_for_state(&self.state);
         if fforeground.0 != 0 {
             refresh_status_bar(&self.state);
+        } else if zim_profile_active(&self.state) {
+            // Clicking our own toolbar/menu or another window on the same
+            // foreground thread must not hide the toolbar.
+            refresh_status_bar(&self.state);
         } else {
             let status_window = self.state.borrow().status_window;
-            // Clicking our own toolbar/menu or another window of the host
-            // process must not hide the toolbar. Only hide it when focus
-            // really moved to a different application.
-            let fg = unsafe { GetForegroundWindow() };
-            let mut fg_pid = 0u32;
-            if !fg.0.is_null() {
-                unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)); }
-            }
-            if fg_pid == std::process::id() && zim_profile_active(&self.state) {
-                refresh_status_bar(&self.state);
-            } else {
-                zim_win::hide_status_bar(status_window);
-            }
+            hide_status_bar(status_window);
         }
         Ok(())
     }
@@ -1871,7 +1900,6 @@ impl ITfTextInputProcessor_Impl for ZimTextService_Impl {
         .into();
         unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &key_sink, true)? };
         let window = zim_win::create().unwrap_or(0);
-        let status_window = zim_win::create_status_bar().unwrap_or(0);
         let symbol_window = zim_win::create_symbol_palette().unwrap_or(0);
         let soft_keyboard_window = create_soft_keyboard().unwrap_or(0);
         let mut st = self.state.borrow_mut();
@@ -1879,14 +1907,14 @@ impl ITfTextInputProcessor_Impl for ZimTextService_Impl {
         st.keystroke_mgr = Some(keystroke_mgr);
         st.client_id = tid;
         st.window = window;
-        st.status_window = status_window;
+        st.status_window = 0;
         st.symbol_window = symbol_window;
         st.soft_keyboard_window = soft_keyboard_window;
         let start_daemon = !st.voice_daemon_started;
         st.voice_daemon_started = true;
         drop(st);
-        refresh_status_bar(&self.state);
         install_ui_handlers(&self.state);
+        refresh_status_bar(&self.state);
         if start_daemon {
             let _ = launch_voice_daemon();
         }
@@ -1912,10 +1940,13 @@ impl ITfTextInputProcessor_Impl for ZimTextService_Impl {
         if let Some(keystroke) = keystroke {
             unsafe { let _ = keystroke.UnadviseKeyEventSink(tid); }
         }
-        hide_window(window);
-        hide_status_bar(status_window);
-        hide_symbol_palette(symbol_window);
-        hide_soft_keyboard(soft_keyboard_window);
+        // Destroy rather than hide: every TSF activation otherwise leaves a
+        // permanent window set behind in the host process, and topmost
+        // toolbars from previous activations pile up on the desktop.
+        destroy_window(window);
+        destroy_status_bar(status_window);
+        destroy_window(symbol_window);
+        destroy_window(soft_keyboard_window);
         let mut st = self.state.borrow_mut();
         st.thread_mgr = None;
         st.window = 0;

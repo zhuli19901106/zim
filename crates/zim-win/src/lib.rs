@@ -25,7 +25,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     RectF, SmoothingModeAntiAlias, StringAlignmentCenter, TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenEventW, OpenMutexW, SetEvent, EVENT_MODIFY_STATE,
+    OpenEventW, OpenMutexW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
@@ -67,17 +68,17 @@ pub fn foreground_is_current_process() -> bool {
     }
 }
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
-    HWND_BROADCAST, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TrackPopupMenu, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GUITHREADINFO, ULW_ALPHA, WS_EX_LAYERED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
+    GetWindowThreadProcessId, HWND_BROADCAST, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GUITHREADINFO, ULW_ALPHA, WS_EX_LAYERED,
     IDC_ARROW,
     MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MA_NOACTIVATE,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_PAINT,
     WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE,
@@ -168,6 +169,17 @@ pub struct CandidateView<'a> {
     pub preedit: Option<&'a str>,
     /// Caret offset inside `preedit`, counted in chars.
     pub preedit_caret: usize,
+}
+
+/// Win32 window classes are process-global by name. A host that keeps an old
+/// TSF DLL loaded while loading a newer one would otherwise get the old
+/// module's WndProc for new windows. Scope each class name by the address of
+/// its creator inside this module so old and new DLL builds can coexist.
+fn scoped_class(base: &str, tag: usize) -> Vec<u16> {
+    format!("{base}_{tag:x}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -351,7 +363,7 @@ fn position_and_show(hwnd: HWND, state: &RenderState, anchor: Option<(i32, i32)>
 pub fn create() -> Result<isize, String> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class = wide(CLASS_NAME);
+        let class = scoped_class(CLASS_NAME, create as fn() -> Result<isize, String> as usize);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -420,6 +432,21 @@ pub fn hide_window(handle: isize) {
     }
     unsafe {
         ShowWindow(handle as HWND, SW_HIDE);
+    }
+}
+
+/// True while `handle` refers to a live window in this process.
+pub fn is_window(handle: isize) -> bool {
+    handle != 0 && unsafe { IsWindow(handle as HWND) != 0 }
+}
+
+/// Destroy a window created by this module. Must be called on the thread that
+/// owns it (the TSF Deactivate callback runs on that thread).
+pub fn destroy_window(handle: isize) {
+    if handle != 0 {
+        unsafe {
+            DestroyWindow(handle as HWND);
+        }
     }
 }
 
@@ -707,7 +734,13 @@ struct StatusState {
 
 static STATUS: Lazy<Mutex<Option<StatusState>>> = Lazy::new(|| Mutex::new(None));
 static STATUS_POSITIONED_HANDLE: AtomicIsize = AtomicIsize::new(0);
-static STATUS_AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn status_class() -> Vec<u16> {
+    scoped_class(
+        STATUS_CLASS,
+        create_status_bar as fn() -> Result<isize, String> as usize,
+    )
+}
 
 thread_local! {
     /// Optional guard polled while the toolbar is alive; returning false hides
@@ -725,7 +758,7 @@ pub fn set_status_bar_visibility_check(handler: impl Fn() -> bool + 'static) {
 pub fn create_status_bar() -> Result<isize, String> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class = wide(STATUS_CLASS);
+        let class = status_class();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -840,11 +873,14 @@ fn install_status_tooltips(hwnd: HWND) {
     }
 }
 
-pub fn show_status_bar(handle: isize, theme: Theme, chinese: bool, full_width: bool) {
-    if handle == 0 {
+/// Store theme/mode and arm the 200ms visibility timer without showing the
+/// window yet. TSF calls this on every focus/activation so the timer keeps
+/// polling even when the toolbar starts hidden (for example while the IME
+/// switcher overlay is still the foreground window during Activate).
+pub fn prepare_status_bar(handle: isize, theme: Theme, chinese: bool, full_width: bool) {
+    if handle == 0 || !is_window(handle) {
         return;
     }
-    STATUS_AUTO_HIDDEN.store(false, Ordering::Relaxed);
     if let Ok(mut guard) = STATUS.lock() {
         if let Some(state) = guard.as_mut() {
             state.theme = theme;
@@ -859,6 +895,16 @@ pub fn show_status_bar(handle: isize, theme: Theme, chinese: bool, full_width: b
             });
         }
     }
+    unsafe {
+        SetTimer(handle as HWND, 1, 200, None);
+    }
+}
+
+pub fn show_status_bar(handle: isize, theme: Theme, chinese: bool, full_width: bool) {
+    if handle == 0 || !is_window(handle) {
+        return;
+    }
+    prepare_status_bar(handle, theme, chinese, full_width);
     unsafe {
         let hwnd = handle as HWND;
         if STATUS_POSITIONED_HANDLE.load(Ordering::Relaxed) != handle {
@@ -897,18 +943,13 @@ pub fn show_status_bar(handle: isize, theme: Theme, chinese: bool, full_width: b
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        SetTimer(hwnd, 1, 200, None);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         UpdateWindow(hwnd);
     }
 }
 
 pub fn hide_status_bar(handle: isize) {
-    if handle != 0 {
-        // Mark as auto-hidden so the toolbar's visibility timer can restore
-        // it again when the process becomes foreground and Zim becomes the
-        // active input method without requiring a fresh focus event.
-        STATUS_AUTO_HIDDEN.store(true, Ordering::Relaxed);
+    if handle != 0 && is_window(handle) {
         unsafe {
             ShowWindow(handle as HWND, SW_HIDE);
         }
@@ -918,6 +959,161 @@ pub fn hide_status_bar(handle: isize) {
             }
         }
     }
+}
+
+/// Destroy one toolbar window and stop its visibility timer. Must run on the
+/// window's owning thread (TSF Deactivate does this for each activation).
+pub fn destroy_status_bar(handle: isize) {
+    if handle == 0 || !is_window(handle) {
+        return;
+    }
+    unsafe {
+        KillTimer(handle as HWND, 1);
+        DestroyWindow(handle as HWND);
+    }
+    if STATUS_POSITIONED_HANDLE.load(Ordering::Relaxed) == handle {
+        STATUS_POSITIONED_HANDLE.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut guard) = STATUS.lock() {
+        if let Some(state) = guard.as_mut() {
+            state.hovered = None;
+        }
+    }
+}
+
+struct StatusCleanupCtx {
+    self_pid: u32,
+    keep: isize,
+    keep_class: Vec<u16>,
+    closed: usize,
+}
+
+unsafe extern "system" fn enum_old_status_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut StatusCleanupCtx);
+    if hwnd as isize == ctx.keep {
+        return 1;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != ctx.self_pid {
+        return 1;
+    }
+    let mut name = [0u16; 128];
+    let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let name = &name[..len as usize];
+    let prefix: Vec<u16> = STATUS_CLASS.encode_utf16().collect();
+    if !name.starts_with(&prefix) {
+        return 1;
+    }
+    // Other threads using this same DLL build keep their own status window;
+    // windows from older DLL versions loaded in this process are stale.
+    if name == ctx.keep_class.as_slice() {
+        return 1;
+    }
+    if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+        ctx.closed += 1;
+    }
+    1
+}
+
+/// Ask windows belonging to older Zim TSF DLL builds in this process to close.
+/// A long-lived host can keep an old DLL loaded after an upgrade; its leaked
+/// toolbars would otherwise overlap the new toolbar forever.
+pub fn close_old_status_bars_except(keep: isize) -> usize {
+    let class = status_class();
+    let keep_class = class[..class.len().saturating_sub(1)].to_vec();
+    let mut ctx = StatusCleanupCtx {
+        self_pid: std::process::id(),
+        keep,
+        keep_class,
+        closed: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_old_status_windows), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.closed
+}
+
+fn process_image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok != 0 {
+            Some(String::from_utf16_lossy(&buffer[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+struct StaleStatusCtx {
+    fg_pid: u32,
+    fg_tid: u32,
+    closed: usize,
+}
+
+unsafe extern "system" fn enum_stale_status_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut StaleStatusCtx);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut name = [0u16; 128];
+    let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let prefix: Vec<u16> = STATUS_CLASS.encode_utf16().collect();
+    if !name[..len as usize].starts_with(&prefix) {
+        return 1;
+    }
+    let mut pid = 0u32;
+    let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == ctx.fg_pid && tid == ctx.fg_tid {
+        return 1;
+    }
+    // The standalone hook host owns its toolbar for the whole session; it is
+    // not attached to the foreground window's TSF thread.
+    if let Some(path) = process_image_path(pid) {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with("\\zim-ime.exe") || lower.ends_with("/zim-ime.exe") {
+            return 1;
+        }
+        if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+            ctx.closed += 1;
+        }
+    }
+    1
+}
+
+/// Close visible Zim status bars whose owning thread is not the foreground
+/// thread. Called periodically by the voice daemon to remove toolbars leaked
+/// by older TSF builds in long-lived host processes.
+pub fn close_stale_status_bars() -> usize {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut fg_pid = 0u32;
+    let fg_tid = if fg.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) }
+    };
+    let mut ctx = StaleStatusCtx {
+        fg_pid,
+        fg_tid,
+        closed: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_stale_status_windows), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.closed
 }
 
 thread_local! {
@@ -1403,11 +1599,12 @@ unsafe extern "system" fn status_wnd_proc(
             let visible = STATUS_VISIBILITY_CHECK.with(|slot| {
                 slot.borrow().as_ref().map_or(true, |check| check())
             });
+            let shown = IsWindowVisible(hwnd) != 0;
             if !visible {
-                if !STATUS_AUTO_HIDDEN.swap(true, Ordering::Relaxed) {
+                if shown {
                     ShowWindow(hwnd, SW_HIDE);
                 }
-            } else if STATUS_AUTO_HIDDEN.swap(false, Ordering::Relaxed) {
+            } else if !shown {
                 let state = STATUS.lock().ok().and_then(|guard| {
                     guard
                         .as_ref()
@@ -1767,7 +1964,10 @@ unsafe fn resize_palette_for_category(hwnd: HWND, category: usize) {
 pub fn create_symbol_palette() -> Result<isize, String> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class = wide(PALETTE_CLASS);
+        let class = scoped_class(
+            PALETTE_CLASS,
+            create_symbol_palette as fn() -> Result<isize, String> as usize,
+        );
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -2200,7 +2400,10 @@ fn soft_keyboard_hit(x: i32, y: i32) -> Option<usize> {
 pub fn create_soft_keyboard() -> Result<isize, String> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class = wide(SOFT_KB_CLASS);
+        let class = scoped_class(
+            SOFT_KB_CLASS,
+            create_soft_keyboard as fn() -> Result<isize, String> as usize,
+        );
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -2817,7 +3020,10 @@ pub fn clear_voice_bar_tick_handler() {
 pub fn create_voice_bar() -> Result<isize, String> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class = wide(VOICE_BAR_CLASS);
+        let class = scoped_class(
+            VOICE_BAR_CLASS,
+            create_voice_bar as fn() -> Result<isize, String> as usize,
+        );
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,

@@ -149,8 +149,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 2. 执行 `cargo build --workspace --release --locked`；
 3. 执行 `cargo build -p zim-tsf --release --target i686-pc-windows-msvc --locked`；
 4. 检查 `assets\sensevoice\model.int8.onnx` 与 `tokens.txt` 是否存在，缺失时提示先运行 `download-sensevoice.cmd`；
-5. 检查 release 产物与运行库文件，组装 `dist\stage`；
-6. 调用 `ISCC.exe` 编译 `installer\zim.iss`，传入 `MyAppVersion`、`SourceDir`、`OutputDir`；
+5. 检查 release 产物与运行库文件，组装 `dist\stage`；TSF x64/x86 DLL 按 SHA-256 前 16 位生成独立文件名（`zim_tsf_<hash>.dll` / `zim_tsf32_<hash>.dll`）；
+6. 调用 `ISCC.exe` 编译 `installer\zim.iss`，传入 `MyAppVersion`、`ZimTsfName`、`ZimTsf32Name`、`SourceDir`、`OutputDir`；
 7. 输出安装包路径、大小与 SHA-256。
 
 最终产物位于：
@@ -171,8 +171,8 @@ dist/stage/
   sherpa-onnx-c-api.dll
   onnxruntime.dll
   tsf/
-    zim_tsf_<version>.dll      # 64 位 TSF
-    zim_tsf32_<version>.dll    # 32 位 TSF
+    zim_tsf_<hash>.dll         # 64 位 TSF，按内容哈希命名
+    zim_tsf32_<hash>.dll       # 32 位 TSF，按内容哈希命名
   setup/
     register-tsf.ps1
     unregister-tsf.ps1
@@ -181,7 +181,7 @@ dist/stage/
     tokens.txt
 ```
 
-- TSF DLL 使用带版本号的文件名，运行中的宿主不会锁定新版文件；安装器更新注册表指向新文件。
+- TSF DLL 是进程内 COM 组件，会随输入法激活加载到各个宿主进程；每个构建使用独立的内容哈希文件名，安装器配合 `onlyifdoesntexist` 不覆盖运行中进程已映射的旧 DLL，只更新注册表指向新文件。旧进程继续使用旧版本直至退出，新激活/新启动的进程加载新版本。
 - 运行库来自仓库中的 `assets\sensevoice\sherpa\`；模型来自 `assets\sensevoice\`，由 `download-sensevoice.cmd` 下载。
 - 打包脚本要求 `assets\sensevoice\model.int8.onnx`、`tokens.txt`、运行库 DLL 以及上述 release 产物存在。
 
@@ -192,22 +192,22 @@ dist/stage/
 | 内容 | 路径 |
 | --- | --- |
 | 桌面端/语音助手/备用宿主/运行库 | `{localappdata}\zim` |
-| TSF DLL | `{localappdata}\zim\tsf\zim_tsf_<version>.dll`、`zim_tsf32_<version>.dll` |
+| TSF DLL | `{localappdata}\zim\tsf\zim_tsf_<hash>.dll`、`zim_tsf32_<hash>.dll` |
 | 安装辅助脚本 | `{localappdata}\zim\setup\` |
 | SenseVoice 模型 | `{userappdata}\zim\models\sensevoice\` |
 | 用户配置/词频/语音历史 | `%APPDATA%\zim\`（不随安装包覆盖） |
 
-设置项：`DefaultDirName={localappdata}\zim`、`DisableDirPage=yes`、`PrivilegesRequired=admin`（写入 `HKLM` 所需）。安装包向导使用 Inno Setup 可用的默认语言资源。
+设置项：`DefaultDirName={localappdata}\zim`、`DisableDirPage=yes`、`PrivilegesRequired=admin`（写入 `HKLM` 所需）。安装包向导使用 Inno Setup 可用的默认语言资源。Inno 的 `CloseApplications=no` 关闭 Restart Manager 自动关闭行为，避免安装器枚举并强制关闭所有加载 TSF DLL 的宿主进程（包括 Explorer）。
 
 ### 8.2 安装前停止进程
 
-`[Code]` 中的 `PrepareToInstall` 与 `InitializeUninstall` 通过 `taskkill.exe` 结束：
+`[Code]` 中的 `PrepareToInstall` 与 `InitializeUninstall` 只通过 `taskkill.exe` 结束 Zim 自己的辅助进程：
 
 - `zim-voice.exe`
 - `zim-desktop.exe`
 - `zim-ime.exe`
 
-已加载旧 TSF DLL 的宿主程序（记事本、浏览器、Office 等）无法由安装器结束，需要在安装前手动完全退出。
+安装器不会关闭 Explorer、浏览器、Office、聊天软件等宿主程序。已加载旧 TSF DLL 的宿主进程保留旧文件映射并继续工作；新版 DLL 使用新的哈希文件名写入 `{app}\tsf`，随后注册表指向新文件，新启动或重新激活输入法的进程自动加载新版。旧进程完全退出后释放旧 DLL。
 
 ### 8.3 注册表与输入法注册
 
@@ -281,7 +281,7 @@ cargo build -p zim-tsf
 | 打包提示缺少 SenseVoice 模型 | 运行 `.\download-sensevoice.cmd`，确认 `assets\sensevoice\model.int8.onnx` 与 `tokens.txt` 校验通过 |
 | 模型下载失败/校验不匹配 | 检查网络后重试；脚本会自动删除 `.part` 临时文件；可用 `-BaseUrl` 指定镜像 |
 | 安装后输入法列表没有 Zim | 检查 `InstallLayoutOrTip` 是否成功；重新运行安装器；必要时切换 `Win+Space` 或重启 |
-| 更新后仍是旧行为 | 完全退出并重开已加载旧 DLL 的宿主程序 |
+| 更新后仍是旧行为 | 升级不会强制关闭宿主程序；已运行的程序继续使用旧 DLL，完全退出并重开后才加载新版 |
 | 本地语音不可用 | 检查模型目录下 `model.int8.onnx`、`tokens.txt` 是否存在；远程引擎检查 API Key 与网络 |
-| 32 位应用无法使用 | 确认安装包包含 `zim_tsf32_<version>.dll` 且写入了 `WOW6432Node` 注册项 |
+| 32 位应用无法使用 | 确认安装包包含 `zim_tsf32_<hash>.dll` 且写入了 `WOW6432Node` 注册项 |
 | 暂存目录很大 | 正常，包含 SenseVoice 模型；`dist\stage` 可删除，最终安装包自包含 |

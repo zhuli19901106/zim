@@ -15,8 +15,13 @@
 #define ZimProfileGuid "{{C4D5E6F7-8A9B-4C1D-A2E3-F4B5C6D7E8F9}"
 #define ZimKeyboardCategory "{{34745C63-B2F0-4784-8B67-5E12C8701A31}"
 #define ZimLangKey "0x00000804"
-#define ZimTsfName "zim_tsf_" + MyAppVersion + ".dll"
-#define ZimTsf32Name "zim_tsf32_" + MyAppVersion + ".dll"
+; build-installer.ps1 passes the actual content-hash filenames via /D.
+#ifndef ZimTsfName
+  #define ZimTsfName "zim_tsf_" + MyAppVersion + ".dll"
+#endif
+#ifndef ZimTsf32Name
+  #define ZimTsf32Name "zim_tsf32_" + MyAppVersion + ".dll"
+#endif
 
 [Setup]
 AppId={{7E61B30A-4A0E-4F3E-9B5D-2A9D1C6E8A10}
@@ -45,7 +50,11 @@ VersionInfoProductName=Zim 输入法
 VersionInfoDescription=Zim 输入法安装程序
 VersionInfoCompany=Zim
 InfoBeforeFile=before-install.txt
-CloseApplications=yes
+; Never use Restart Manager to close every process that has a TSF DLL loaded
+; (Explorer, browsers, chat apps, editors...). The TSF DLL names are content
+; hashed and installed with onlyifdoesntexist, so running hosts keep their old
+; mapped file and new activations pick up the new DLL via the registry.
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
@@ -57,8 +66,8 @@ Source: "{#SourceDir}\zim-voice.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\zim-ime.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\sherpa-onnx-c-api.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\tsf\{#ZimTsfName}"; DestDir: "{app}\tsf"; Flags: ignoreversion
-Source: "{#SourceDir}\tsf\{#ZimTsf32Name}"; DestDir: "{app}\tsf"; Flags: ignoreversion
+Source: "{#SourceDir}\tsf\{#ZimTsfName}"; DestDir: "{app}\tsf"; Flags: onlyifdoesntexist
+Source: "{#SourceDir}\tsf\{#ZimTsf32Name}"; DestDir: "{app}\tsf"; Flags: onlyifdoesntexist
 Source: "{#SourceDir}\models\sensevoice\model.int8.onnx"; DestDir: "{userappdata}\zim\models\sensevoice"; Flags: ignoreversion
 Source: "{#SourceDir}\models\sensevoice\tokens.txt"; DestDir: "{userappdata}\zim\models\sensevoice"; Flags: ignoreversion
 Source: "{#SourceDir}\setup\register-tsf.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion

@@ -127,7 +127,7 @@ cargo build -p zim-tsf --target i686-pc-windows-msvc
 .\uninstall-tsf.cmd
 ```
 
-输入法 DLL 按进程加载：更新后请先完全关闭再重新打开目标程序（记事本、浏览器、Office 等）。更推荐日常开发与正式安装都使用 `build-installer.cmd` 生成安装包；命令行脚本仅用于快速迭代。
+输入法 DLL 按进程加载，且每个构建使用独立文件名的 TSF DLL：安装不会覆盖运行中程序已加载的旧 DLL，也不需要关闭浏览器、Office 或资源管理器。已经运行的程序会继续使用旧版本直到完全退出重开，之后启动或重新激活的程序自动使用新版本。更推荐日常开发与正式安装都使用 `build-installer.cmd` 生成安装包；命令行脚本仅用于快速迭代。
 
 ## 使用说明
 

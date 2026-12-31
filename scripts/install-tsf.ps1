@@ -191,6 +191,13 @@ Write-Host "  x64 DLL: $destDll"
 if ($dll32) { Write-Host "  x86 DLL: $dll32" }
 Write-Host '  按 Win+Space 切换到「Zim 输入法」；或到 设置 → 时间和语言 → 语言和区域 → 中文 → 选项 中添加。'
 
+# One-shot cleanup of toolbars leaked by older TSF DLL builds still resident
+# in long-lived host processes (Explorer, WeChat, browsers, editors, ...).
+$installedVoice = Join-Path $zimDir 'zim-voice.exe'
+if (Test-Path $installedVoice) {
+    Start-Process -FilePath $installedVoice -ArgumentList '--cleanup-status-bars' -WindowStyle Hidden -Wait
+}
+
 $restartTargets = @('notepad', 'notepad++', 'Code', 'chrome', 'msedge', 'firefox', 'WINWORD', 'EXCEL', 'POWERPNT', 'WindowsTerminal')
 $openTargets = Get-Process -Name $restartTargets -ErrorAction SilentlyContinue | Sort-Object Name -Unique
 if ($openTargets) {

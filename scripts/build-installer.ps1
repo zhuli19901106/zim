@@ -88,21 +88,34 @@ $setupDir = Join-Path $stage 'setup'
 $modelDir = Join-Path $stage 'models\sensevoice'
 New-Item -ItemType Directory -Force -Path $tsfDir, $setupDir, $modelDir | Out-Null
 
+# TSF is an in-proc DLL loaded into every host application. Ship every build
+# under a content-hash filename so setup never overwrites a DLL that running
+# processes have mapped; existing apps keep the old file until they exit and
+# new activations load the new file via the updated registry pointer.
+$tsf64Source = Join-Path $release 'zim_tsf.dll'
+$tsf32Source = Join-Path $x86Release 'zim_tsf.dll'
+$tsf64Hash = (Get-FileHash $tsf64Source -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+$tsf32Hash = (Get-FileHash $tsf32Source -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+$tsf64Name = "zim_tsf_$tsf64Hash.dll"
+$tsf32Name = "zim_tsf32_$tsf32Hash.dll"
+
 Copy-Item (Join-Path $release 'zim-desktop.exe') (Join-Path $stage 'zim-desktop.exe') -Force
 Copy-Item (Join-Path $release 'zim-voice.exe') (Join-Path $stage 'zim-voice.exe') -Force
 Copy-Item (Join-Path $release 'zim-ime.exe') (Join-Path $stage 'zim-ime.exe') -Force
 Copy-Item (Join-Path $root 'assets\sensevoice\sherpa\sherpa-onnx-c-api.dll') (Join-Path $stage 'sherpa-onnx-c-api.dll') -Force
 Copy-Item (Join-Path $root 'assets\sensevoice\sherpa\onnxruntime.dll') (Join-Path $stage 'onnxruntime.dll') -Force
-Copy-Item (Join-Path $release 'zim_tsf.dll') (Join-Path $tsfDir "zim_tsf_$version.dll") -Force
-Copy-Item (Join-Path $x86Release 'zim_tsf.dll') (Join-Path $tsfDir "zim_tsf32_$version.dll") -Force
+Copy-Item $tsf64Source (Join-Path $tsfDir $tsf64Name) -Force
+Copy-Item $tsf32Source (Join-Path $tsfDir $tsf32Name) -Force
 Copy-Item (Join-Path $root 'assets\sensevoice\model.int8.onnx') (Join-Path $modelDir 'model.int8.onnx') -Force
 Copy-Item (Join-Path $root 'assets\sensevoice\tokens.txt') (Join-Path $modelDir 'tokens.txt') -Force
 Copy-Item (Join-Path $root 'scripts\installer-register-tsf.ps1') (Join-Path $setupDir 'register-tsf.ps1') -Force
 Copy-Item (Join-Path $root 'scripts\installer-unregister-tsf.ps1') (Join-Path $setupDir 'unregister-tsf.ps1') -Force
 
 Write-Host '==> compiling installer with Inno Setup...'
+Write-Host "    TSF x64: $tsf64Name"
+Write-Host "    TSF x86: $tsf32Name"
 $iss = Join-Path $root 'installer\zim.iss'
-& $iscc "/DMyAppVersion=$version" "/DSourceDir=$stage" "/DOutputDir=$dist" $iss
+& $iscc "/DMyAppVersion=$version" "/DZimTsfName=$tsf64Name" "/DZimTsf32Name=$tsf32Name" "/DSourceDir=$stage" "/DOutputDir=$dist" $iss
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 编译失败' }
 
 $installer = Join-Path $dist "Zim-Setup-$version.exe"
